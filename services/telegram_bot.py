@@ -74,412 +74,61 @@ def get_status() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# URL extraction
-# ---------------------------------------------------------------------------
-
-_TWEET_URL_RE = re.compile(
-    r'https?://(?:www\.|mobile\.|m\.)?(?:twitter\.com|x\.com)/\w+/status/\d+'
-)
-
-_XHS_URL_RE = re.compile(
-    r'https?://(?:' + XHSService.SHORTLINK_HOST_PATTERN +
-    r'|(?:www\.)?xiaohongshu\.com/explore/[a-f0-9]+)[^\s]*',
-    re.I,
-)
-
-_WECHAT_URL_RE = re.compile(
-    r'https?://mp\.weixin\.qq\.com/s[/\?][^\s]+'
-)
-
-_YOUTUBE_URL_RE = re.compile(
-    r'https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/)|youtu\.be/)'
-    r'[A-Za-z0-9_-]{11}'
-)
-
-
-def _extract_twitter_url(text: str) -> Optional[str]:
-    m = _TWEET_URL_RE.search(text)
-    return m.group(0) if m else None
-
-
-def _extract_xhs_url(text: str) -> Optional[str]:
-    m = _XHS_URL_RE.search(text)
-    return m.group(0) if m else None
-
-
-def _extract_wechat_url(text: str) -> Optional[str]:
-    m = _WECHAT_URL_RE.search(text)
-    return m.group(0) if m else None
-
-
-def _extract_youtube_url(text: str) -> Optional[str]:
-    m = _YOUTUBE_URL_RE.search(text)
-    return m.group(0) if m else None
-
-
-def _extract_any_url(text: str) -> Optional[str]:
-    """Extract the first http/https URL from text."""
-    import re as _re
-    m = _re.search(r'https?://\S+', text)
-    return m.group(0).rstrip('.,)>»') if m else None
-
-
-# ---------------------------------------------------------------------------
-# Handlers (closures over submit_callback)
+# Universal inbox handlers (all platform decisions live in submission_service)
 # ---------------------------------------------------------------------------
 
 def _make_handlers(submit_callback: Callable):
+    from services.submission_service import extract_all_urls, parse_tags
 
     async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user = update.effective_user
         owner = load_owner()
         if owner is None:
             save_owner(user.id, user.username or '', user.first_name or '')
-            await update.message.reply_text(
-                f"👋 Hi {user.first_name}! You are now the owner of this bot.\n"
-                "Send or forward any tweet link to save it.\n\n"
-                "/status — show queue info"
-            )
+            await update.message.reply_text('👋 Registered as owner. Send URLs to archive. /status shows the queue.')
         elif owner['user_id'] == user.id:
-            await update.message.reply_text(
-                "👋 Welcome back! Send me a Twitter/X URL to save it.\n"
-                "/status — show queue info"
-            )
-        # Non-owner: silently ignore
+            await update.message.reply_text('👋 Send URLs to archive. /status shows the queue.')
+        else:
+            logger.warning('Unauthorized Telegram /start from user_id=%s', user.id)
 
     async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         owner = load_owner()
         if owner is None or owner['user_id'] != update.effective_user.id:
+            logger.warning('Unauthorized Telegram /status from user_id=%s', update.effective_user.id)
             return
-        # Deferred import — safe since app.py is fully loaded before bot starts
         from app import processing_queue
-        queue_size = processing_queue.qsize()
-        await update.message.reply_text(
-            f"📊 Queue: {queue_size} pending task(s)\n"
-            "Full details at the web UI."
-        )
+        await update.message.reply_text(f'📊 Queue: {processing_queue.qsize()} pending task(s)\nFull details at the web UI.')
 
     async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         owner = load_owner()
         if owner is None or owner['user_id'] != update.effective_user.id:
+            logger.warning('Unauthorized Telegram message from user_id=%s', update.effective_user.id)
             return
-
         text = (update.message.text or update.message.caption or '').strip()
-
-        # XiaoHongShu URL
-        xhs_url = _extract_xhs_url(text)
-        if xhs_url:
+        urls = extract_all_urls(text)
+        if not urls:
+            await update.message.reply_text('✗ No URL found.')
+            return
+        tags = parse_tags(text)
+        lines = []
+        for url in urls:
             try:
-                from services.xhs_service import XHSService
-                from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                xhs_url = XHSService.resolve_xhslink(xhs_url)
-                xhs_url = XHSService.normalize_xhs_url(xhs_url)
-                if not XHSService.is_valid_xhs_url(xhs_url):
-                    await update.message.reply_text("❌ Invalid XiaoHongShu URL.")
-                    return
-                conn = get_db_connection()
-                existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (xhs_url,)).fetchone()
-                if existing:
-                    conn.close()
-                    await update.message.reply_text(
-                        f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                    )
+                result = await asyncio.to_thread(submit_callback, url, tags=tags)
+                if not result.get('success'):
+                    lines.append('✗ Unsupported URL')
+                elif result.get('duplicate'):
+                    lines.append(f"↺ {result['platform']} — Already archived/queued, task #{result['task_id']}")
                 else:
-                    import sqlite3 as _sq
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'xhs')",
-                        (xhs_url, format_time_for_db(get_current_time()))
-                    )
-                    task_id = cursor.lastrowid
-                    conn.commit()
-                    conn.close()
-                    processing_queue.put((task_id, xhs_url))
-                    await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-            except Exception as e:
-                await update.message.reply_text(f"❌ XHS submit failed: {e}")
-            return
-
-        # WeChat 公众号 URL
-        wechat_url = _extract_wechat_url(text)
-        if wechat_url:
-            try:
-                from services.wechat_service import WechatService
-                from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                if not WechatService.is_valid_wechat_url(wechat_url):
-                    await update.message.reply_text("❌ Invalid WeChat URL.")
-                    return
-                conn = get_db_connection()
-                existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (wechat_url,)).fetchone()
-                if existing:
-                    conn.close()
-                    await update.message.reply_text(
-                        f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                    )
-                else:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'wechat')",
-                        (wechat_url, format_time_for_db(get_current_time()))
-                    )
-                    task_id = cursor.lastrowid
-                    conn.commit()
-                    conn.close()
-                    processing_queue.put((task_id, wechat_url))
-                    await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-            except Exception as e:
-                await update.message.reply_text(f"❌ WeChat submit failed: {e}")
-            return
-
-        # YouTube URL
-        youtube_url = _extract_youtube_url(text)
-        if youtube_url:
-            try:
-                from services.youtube_service import YoutubeService
-                from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                youtube_url = YoutubeService.normalize_url(youtube_url)
-                conn = get_db_connection()
-                existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (youtube_url,)).fetchone()
-                if existing:
-                    conn.close()
-                    await update.message.reply_text(
-                        f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                    )
-                else:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'youtube')",
-                        (youtube_url, format_time_for_db(get_current_time()))
-                    )
-                    task_id = cursor.lastrowid
-                    conn.commit()
-                    conn.close()
-                    processing_queue.put((task_id, youtube_url))
-                    await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-            except Exception as e:
-                await update.message.reply_text(f"❌ YouTube submit failed: {e}")
-            return
-
-        # Douyin / TikTok URL
-        from services.douyin_service import DouyinService
-        douyin_url = DouyinService.extract_url_from_share_text(text)
-        if douyin_url:
-            try:
-                from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                conn = get_db_connection()
-                existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (douyin_url,)).fetchone()
-                if existing:
-                    conn.close()
-                    await update.message.reply_text(
-                        f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                    )
-                else:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'douyin')",
-                        (douyin_url, format_time_for_db(get_current_time()))
-                    )
-                    task_id = cursor.lastrowid
-                    conn.commit()
-                    conn.close()
-                    processing_queue.put((task_id, douyin_url))
-                    await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-            except Exception as e:
-                await update.message.reply_text(f"❌ Douyin submit failed: {e}")
-            return
-
-        # Weibo URL
-        from services.weibo_service import WeiboService
-        weibo_url = WeiboService.extract_url_from_share_text(text)
-        if weibo_url:
-            try:
-                from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                conn = get_db_connection()
-                existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (weibo_url,)).fetchone()
-                if existing:
-                    conn.close()
-                    await update.message.reply_text(
-                        f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                    )
-                else:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'weibo')",
-                        (weibo_url, format_time_for_db(get_current_time()))
-                    )
-                    task_id = cursor.lastrowid
-                    conn.commit()
-                    conn.close()
-                    processing_queue.put((task_id, weibo_url))
-                    await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-            except Exception as e:
-                await update.message.reply_text(f"❌ Weibo submit failed: {e}")
-            return
-
-        # Kuaishou URL
-        from services.kuaishou_service import KuaishouService
-        kuaishou_url = KuaishouService.extract_url_from_share_text(text)
-        if kuaishou_url:
-            try:
-                from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                conn = get_db_connection()
-                existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (kuaishou_url,)).fetchone()
-                if existing:
-                    conn.close()
-                    await update.message.reply_text(
-                        f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                    )
-                else:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'kuaishou')",
-                        (kuaishou_url, format_time_for_db(get_current_time()))
-                    )
-                    task_id = cursor.lastrowid
-                    conn.commit()
-                    conn.close()
-                    processing_queue.put((task_id, kuaishou_url))
-                    await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-            except Exception as e:
-                await update.message.reply_text(f"❌ Kuaishou submit failed: {e}")
-            return
-
-        # Instagram URL
-        from services.instagram_service import InstagramService
-        instagram_url = InstagramService.extract_url_from_share_text(text)
-        if instagram_url:
-            try:
-                from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                conn = get_db_connection()
-                existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (instagram_url,)).fetchone()
-                if existing:
-                    conn.close()
-                    await update.message.reply_text(
-                        f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                    )
-                else:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'instagram')",
-                        (instagram_url, format_time_for_db(get_current_time()))
-                    )
-                    task_id = cursor.lastrowid
-                    conn.commit()
-                    conn.close()
-                    processing_queue.put((task_id, instagram_url))
-                    await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-            except Exception as e:
-                await update.message.reply_text(f"❌ Instagram submit failed: {e}")
-            return
-
-        # Bilibili URL
-        from services.bilibili_service import BilibiliService
-        bilibili_url = BilibiliService.extract_url_from_share_text(text)
-        if bilibili_url:
-            try:
-                from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                conn = get_db_connection()
-                existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (bilibili_url,)).fetchone()
-                if existing:
-                    conn.close()
-                    await update.message.reply_text(
-                        f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                    )
-                else:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'bilibili')",
-                        (bilibili_url, format_time_for_db(get_current_time()))
-                    )
-                    task_id = cursor.lastrowid
-                    conn.commit()
-                    conn.close()
-                    processing_queue.put((task_id, bilibili_url))
-                    await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-            except Exception as e:
-                await update.message.reply_text(f"❌ Bilibili submit failed: {e}")
-            return
-
-        # Zhihu URL
-        from services.zhihu_service import ZhihuService
-        zhihu_url = ZhihuService.extract_url_from_share_text(text)
-        if zhihu_url:
-            try:
-                from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                zhihu_url = ZhihuService.normalize_zhihu_url(zhihu_url)
-                conn = get_db_connection()
-                existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (zhihu_url,)).fetchone()
-                if existing:
-                    conn.close()
-                    await update.message.reply_text(
-                        f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                    )
-                else:
-                    cursor = conn.cursor()
-                    cursor.execute(
-                        "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'zhihu')",
-                        (zhihu_url, format_time_for_db(get_current_time()))
-                    )
-                    task_id = cursor.lastrowid
-                    conn.commit()
-                    conn.close()
-                    processing_queue.put((task_id, zhihu_url))
-                    await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-            except Exception as e:
-                await update.message.reply_text(f"❌ Zhihu submit failed: {e}")
-            return
-
-        # Twitter/X URL
-        url = _extract_twitter_url(text)
-        if not url:
-            # Generic webpage fallback — any http/https URL
-            from services.webpage_service import WebpageService
-            webpage_url = _extract_any_url(text)
-            if webpage_url and WebpageService.is_valid_webpage_url(webpage_url):
-                try:
-                    from app import processing_queue, get_db_connection, format_time_for_db, get_current_time
-                    conn = get_db_connection()
-                    existing = conn.execute('SELECT id, status FROM tasks WHERE url = ?', (webpage_url,)).fetchone()
-                    if existing:
-                        conn.close()
-                        await update.message.reply_text(
-                            f"⚠️ Already queued/saved (task #{existing['id']}, status: {existing['status']})"
-                        )
-                    else:
-                        cursor = conn.cursor()
-                        cursor.execute(
-                            "INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, 'pending', ?, 'webpage')",
-                            (webpage_url, format_time_for_db(get_current_time()))
-                        )
-                        task_id = cursor.lastrowid
-                        conn.commit()
-                        conn.close()
-                        processing_queue.put((task_id, webpage_url))
-                        await update.message.reply_text(f"✅ Added to queue (task #{task_id})")
-                except Exception as e:
-                    await update.message.reply_text(f"❌ Webpage submit failed: {e}")
-                return
-            await update.message.reply_text(
-                "❌ No supported URL found. Supports: Twitter/X, XiaoHongShu, WeChat, YouTube, Douyin/TikTok, Weibo, Bilibili, Kuaishou, or any webpage URL."
-            )
-            return
-
-        result = submit_callback(url)
-        if not result.get('success'):
-            await update.message.reply_text("❌ Invalid URL.")
-        elif result.get('duplicate'):
-            await update.message.reply_text(
-                f"⚠️ Already saved (task #{result['task_id']}, status: {result['status']})"
-            )
-        else:
-            await update.message.reply_text(
-                f"✅ Added to queue (task #{result['task_id']})"
-            )
+                    lines.append(f"✓ {result['platform']} — queued, task #{result['task_id']}")
+            except Exception:
+                logger.exception('Telegram submission failed')
+                lines.append('✗ Submission failed; check server logs')
+        await update.message.reply_text('\n'.join(lines))
 
     return start_handler, status_handler, message_handler
 
-
 # ---------------------------------------------------------------------------
+
 # Bot runner
 # ---------------------------------------------------------------------------
 
@@ -509,7 +158,7 @@ async def _async_run(token: str, submit_callback: Callable) -> None:
         )
         await application.initialize()
         await application.start()
-        await application.updater.start_polling(stop_signals=None)
+        await application.updater.start_polling()
         logger.info("Telegram bot polling started")
         # Run until stop_bot() sets _bot_running = False
         while _bot_running:

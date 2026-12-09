@@ -1,8 +1,9 @@
 import os
+import re
 import tempfile
 import requests
 from typing import List, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 from pathlib import Path
 from tqdm import tqdm
 from models.media_file import MediaFile
@@ -44,6 +45,21 @@ class MediaDownloader:
         self.image_extensions = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'}
         # Supported video formats
         self.video_extensions = {'.mp4', '.mov', '.avi', '.webm', '.mkv'}
+
+    @staticmethod
+    def _best_x_image_url(url: str) -> str:
+        """Use X's original media or unsized profile image, not the page thumbnail."""
+        parsed = urlparse(url)
+        if parsed.hostname != 'pbs.twimg.com':
+            return url
+        params = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+                  if key != 'name']
+        if parsed.path.startswith('/media/'):
+            return parsed._replace(query=urlencode(params + [('name', 'orig')])).geturl()
+        if parsed.path.startswith('/profile_images/'):
+            path = re.sub(r'_(?:normal|bigger|mini|\d+x\d+)(?=\.[^.]+$)', '', parsed.path)
+            return parsed._replace(path=path, query=urlencode(params)).geturl()
+        return url
     
     def download_images(self, media_urls: List[str], save_path: str) -> List[MediaFile]:
         """
@@ -69,12 +85,18 @@ class MediaDownloader:
             try:
                 filename = self.get_media_filename(url, i, 'image')
                 local_path = os.path.join(images_dir, filename)
+                download_url = self._best_x_image_url(url)
                 
                 info(f"[MediaDownloader] Downloading image {i}/{len(media_urls)}: {filename}")
                 
-                if self._download_file(url, local_path):
+                downloaded = self._download_file(download_url, local_path)
+                if not downloaded and download_url != url:
+                    downloaded = self._download_file(url, local_path)
+                    if downloaded:
+                        download_url = url
+                if downloaded:
                     media_file = MediaFile(
-                        url=url,
+                        url=download_url,
                         local_path=local_path,
                         media_type='photo',
                         filename=filename
@@ -246,14 +268,19 @@ class MediaDownloader:
                 file_path = os.path.join(save_path, filename)
                 
                 # Download file
-                ok = self._download_file(url, file_path, show_progress=True)
+                download_url = self._best_x_image_url(url)
+                ok = self._download_file(download_url, file_path, show_progress=True)
+                if not ok and download_url != url:
+                    ok = self._download_file(url, file_path, show_progress=True)
+                    if ok:
+                        download_url = url
                 if ok:
                     # Get file size
                     file_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
 
                     # Create MediaFile object for avatar
                     media_file = MediaFile(
-                        url=url,
+                        url=download_url,
                         local_path=file_path,
                         media_type='photo',  # Avatar is treated as photo
                         filename=filename
@@ -285,6 +312,11 @@ class MediaDownloader:
             
             # Try to extract file extension from URL
             original_ext = Path(path).suffix.lower()
+
+            if not original_ext and media_type == 'image' and parsed_url.hostname == 'pbs.twimg.com':
+                fmt = dict(parse_qsl(parsed_url.query)).get('format', '').lower()
+                if f'.{fmt}' in self.image_extensions:
+                    original_ext = f'.{fmt}'
             
             # If no extension in URL, set default extension based on media type
             if not original_ext:

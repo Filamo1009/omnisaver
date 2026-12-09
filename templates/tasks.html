@@ -291,6 +291,7 @@
     }
 
     function deleteTask(taskId, btn) {
+        if (!confirm(`Permanently delete task #${taskId} and all its saved files? This cannot be undone.`)) return;
         const restore = btnSpinner(btn);
         fetch(`/delete/${taskId}`, { method: 'POST', headers: { 'Content-Type': 'application/json' } })
             .then(r => r.json())

@@ -3,7 +3,7 @@ services:
     image: busybox
     command: >
       sh -c "
-        mkdir -p /data/saved_tweets /data/xhs &&
+        mkdir -p /data/xhs &&
         touch /data/xhs/cookies.json &&
         [ -f /app/config.ini ] || cp /app/config.ini.example /app/config.ini
       "
@@ -12,20 +12,24 @@ services:
       - .:/app
 
   omnisaver:
-    image: irritable0971/omnisaver:latest
-    # To build locally instead: replace the line above with `build: .`
+    build: .
     ports:
-      - "6201:6201"
+      - "127.0.0.1:6201:6201"
     volumes:
       # Persistent data: database, users, session key, telegram owner
       - ./docker-data:/data
-      # Saved tweets and media
-      - ./docker-data/saved_tweets:/app/saved_tweets
+      # Telegram token and app settings must survive image rebuilds.
+      - ./config.ini:/app/config.ini
+      # Saved archives: set OMNISAVER_ARCHIVE_DIR in .env (git-ignored) to the host folder.
+      # Keep the container path stable so existing task save_path records still resolve.
+      - "${OMNISAVER_ARCHIVE_DIR:-./docker-data/saved_tweets}:/app/saved_tweets"
       # XHS cookies (shared with xiaohongshu-mcp)
       - ./docker-data/xhs:/root/.agent-reach/xhs
       # mcporter config is baked into the image (points to xiaohongshu-mcp:18060)
     environment:
       - DATA_DIR=/data
+      # Private loopback/Tailscale deployment: no web account/password prompt.
+      - LOGIN_DISABLED=true
       - SAVE_PATH=/app/saved_tweets
       - PLAYWRIGHT_HEADLESS=true
       # Uncomment to enable HTTPS:
@@ -40,8 +44,7 @@ services:
 
   xiaohongshu-mcp:
     image: xpzouying/xiaohongshu-mcp
-    ports:
-      - "18060:18060"
+    # Internal sidecar only; no host port needed.
     volumes:
       # XHS cookies (shared with omnisaver)
       - ./docker-data/xhs/cookies.json:/app/cookies.json

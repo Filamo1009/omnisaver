@@ -319,12 +319,6 @@ class TwitterWebScraper:
                 for img in images:
                     src = img.get('src')
                     if src and 'pbs.twimg.com' in src:
-                        # Get original size image
-                        if '?format=' in src:
-                            src = src.split('?')[0] + '?format=jpg&name=large'
-                        elif '&name=' not in src:
-                            src = src + '?name=large'
-                        
                         if src not in media_urls:
                             media_urls.append(src)
                             media_types.append('photo')

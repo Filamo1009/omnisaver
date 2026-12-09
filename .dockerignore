@@ -16,6 +16,8 @@ docker-data/
 
 # Config (mounted separately)
 config.ini
+*cookies*.txt
+*.cookies.txt
 
 # Logs and debug artifacts
 *.log

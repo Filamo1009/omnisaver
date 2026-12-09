@@ -232,10 +232,9 @@
 
     // Delete tweet function
     function deleteTweet() {
-        // Show confirmation dialog
-        if (true) {
-            // Use numeric task_id from server (URL may be a slug and cannot be parsed directly)
-            const taskId = {{ task_id }};
+        if (!confirm('Permanently delete this archive and all its media files? This cannot be undone.')) return;
+        // Use numeric task_id from server (URL may be a slug and cannot be parsed directly)
+        const taskId = {{ task_id }};
 
         // Show loading state
         const deleteBtn = document.querySelector('button[onclick="deleteTweet()"]');
@@ -271,7 +270,6 @@
                 deleteBtn.innerHTML = originalText;
                 deleteBtn.disabled = false;
             });
-    }
     }
 
     // Show notification message

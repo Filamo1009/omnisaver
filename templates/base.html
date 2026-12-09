@@ -166,6 +166,7 @@
                                     <i class="bi bi-gear"></i> {{ t.nav_settings }}
                                 </a>
                             </li>
+                            {% if not config.LOGIN_DISABLED %}
                             <li><hr class="dropdown-divider"></li>
                             <li>
                                 <a class="dropdown-item" href="{{ url_for('change_password') }}">
@@ -178,6 +179,7 @@
                                     <i class="bi bi-box-arrow-right"></i> {{ t.nav_logout }}
                                 </a>
                             </li>
+                            {% endif %}
                         </ul>
                     </div>
                 </div>

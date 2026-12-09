@@ -54,6 +54,17 @@ _SUPPORTED_LANGS = list(_TRANSLATIONS.keys())  # ['en', 'zh_CN']
 # ──────────────────────────────────────────────────────────────────────────────
 
 app = Flask(__name__)
+app.config['LOGIN_DISABLED'] = os.environ.get('LOGIN_DISABLED') == 'true'
+
+@app.before_request
+def local_passwordless_access():
+    """Private deployment only: access is controlled by loopback/Tailscale."""
+    if app.config['LOGIN_DISABLED']:
+        session['logged_in'] = True
+        session['username'] = 'Local'
+        if request.endpoint in ('login', 'logout', 'change_password'):
+            return redirect(url_for('saved'))
+
 # 适配反向代理 (Nginx) 下的 HTTPS 与真实客户端 IP
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
@@ -205,8 +216,8 @@ def login_required(f):
     """
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        # Check if request is for API endpoint
-        if request.path.startswith('/api/'):
+        # Telegram administration is session-only; other API clients keep their existing auth behavior.
+        if request.path.startswith('/api/') and not request.path.startswith('/api/telegram/'):
             return f(*args, **kwargs)
 
         # Check if user is logged in
@@ -403,128 +414,11 @@ def log_unsupported_url(raw: str):
 @app.route('/submit', methods=['POST'])
 @login_required
 def submit_url():
-    """提交URL - 支持 Twitter/X, YouTube, XHS, WeChat"""
-    url = request.form.get('url', '').strip()
-
-    if not url:
-        return jsonify({'success': False, 'message': 'URL is required'})
-
-    # Detect content type
-    content_type = 'tweet'
-    
-    # Try Douyin share text extraction first (mobile app shares a text blob with embedded URL)
-    douyin_extracted = DouyinService.extract_url_from_share_text(url)
-    weibo_extracted = WeiboService.extract_url_from_share_text(url)
-    bilibili_extracted = BilibiliService.extract_url_from_share_text(url)
-    kuaishou_extracted = KuaishouService.extract_url_from_share_text(url)
-    instagram_extracted = InstagramService.extract_url_from_share_text(url)
-    zhihu_extracted = ZhihuService.extract_url_from_share_text(url)
-    pinterest_extracted = PinterestService.extract_url_from_share_text(url)
-    reddit_extracted = RedditService.extract_url_from_share_text(url)
-    threads_extracted = ThreadsService.extract_url_from_share_text(url)
-
-    if douyin_extracted:
-        url = douyin_extracted
-        content_type = 'douyin'
-    elif weibo_extracted:
-        url = weibo_extracted
-        content_type = 'weibo'
-    elif bilibili_extracted:
-        url = bilibili_extracted
-        content_type = 'bilibili'
-    elif kuaishou_extracted:
-        url = kuaishou_extracted
-        content_type = 'kuaishou'
-    elif instagram_extracted:
-        url = instagram_extracted
-        content_type = 'instagram'
-    elif zhihu_extracted:
-        url = ZhihuService.normalize_zhihu_url(zhihu_extracted)
-        content_type = 'zhihu'
-    elif pinterest_extracted:
-        url = pinterest_extracted
-        content_type = 'pinterest'
-    elif reddit_extracted:
-        url = reddit_extracted
-        content_type = 'reddit'
-    elif threads_extracted:
-        url = threads_extracted
-        content_type = 'threads'
-    elif FeishuService.is_valid_feishu_url(url):
-        content_type = 'feishu'
-    elif YoutubeService.is_valid_youtube_url(url):
-        content_type = 'youtube'
-    elif ZhihuService.classify_zhihu_url(url):
-        url = ZhihuService.normalize_zhihu_url(url)
-        content_type = 'zhihu'
-    elif PinterestService.is_valid_pinterest_url(url):
-        content_type = 'pinterest'
-    elif RedditService.is_valid_reddit_url(url):
-        content_type = 'reddit'
-    elif ThreadsService.is_valid_threads_url(url):
-        content_type = 'threads'
-    elif XHSService.is_valid_xhs_url(url):
-        content_type = 'xhs'
-    elif WechatService.is_valid_wechat_url(url):
-        content_type = 'wechat'
-    elif InstagramService.is_valid_instagram_url(url):
-        content_type = 'instagram'
-    elif WeiboService.is_valid_weibo_url(url):
-        content_type = 'weibo'
-    elif TwitterURLParser.is_valid_twitter_url(url):
-        content_type = 'tweet'
-    else:
-        # Try XHS share text extraction (handles xhslink short URLs too)
-        extracted = XHSService.extract_url_from_share_text(url)
-        if extracted:
-            if XHSService.is_xhslink(extracted):
-                extracted = XHSService.resolve_xhslink(extracted)
-            extracted = XHSService.normalize_xhs_url(extracted)
-        if extracted and XHSService.is_valid_xhs_url(extracted):
-            url = extracted
-            content_type = 'xhs'
-        elif extracted and XHSService.is_xhslink(extracted):
-            # resolve_xhslink failed (SSL/network), but it's a known XHS short link
-            url = extracted
-            content_type = 'xhs'
-        elif WebpageService.is_valid_webpage_url(url):
-            content_type = 'webpage'
-        else:
-            log_unsupported_url(url)
-            return jsonify({'success': False, 'message': 'Unsupported URL. Please enter a valid http/https URL.'})
-
-    # Normalize XHS URL
-    if content_type == 'xhs':
-        if XHSService.is_xhslink(url):
-            url = XHSService.resolve_xhslink(url)
-        url = XHSService.normalize_xhs_url(url)
-
-    # 检查是否已经存在相同的URL
-    conn = get_db_connection()
-    existing = conn.execute(
-        'SELECT id FROM tasks WHERE url = ? AND status != "failed"',
-        (url,)
-    ).fetchone()
-
-    if existing:
-        conn.close()
-        return jsonify({'success': False, 'message': 'This URL is already in the queue'})
-
-    # 添加到数据库
-    now = format_time_for_db(get_current_time())
-    cursor = conn.execute(
-        'INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, ?, ?, ?)',
-        (url, 'pending', now, content_type)
-    )
-    task_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-
-    # 添加到处理队列
-    enqueue_task(task_id, url)
-    info(f"[Submit] Added {content_type} task {task_id} to queue. Queue size: {processing_queue.qsize()}")
-
-    return jsonify({'success': True, 'message': f'{content_type.capitalize()} URL added to queue', 'task_id': task_id})
+    from services.submission_service import submit_url as submit
+    result = submit(request.form.get('url', ''), source='web')
+    if not result['success']:
+        return jsonify({'success': False, 'message': 'Unsupported URL. Enter a valid http/https URL.'})
+    return jsonify({**result, 'message': 'This URL is already in the queue' if result['duplicate'] else 'URL added to queue'})
 
 @app.route('/api/status')
 def status():
@@ -2077,143 +1971,15 @@ def api_submit():
                 ]
             }), 400
         
-        # Detect content type (same logic as submit_url)
-        _ct = 'tweet'
-        
-        douyin_extracted = DouyinService.extract_url_from_share_text(url)
-        weibo_extracted = WeiboService.extract_url_from_share_text(url)
-        bilibili_extracted = BilibiliService.extract_url_from_share_text(url)
-        kuaishou_extracted = KuaishouService.extract_url_from_share_text(url)
-        instagram_extracted = InstagramService.extract_url_from_share_text(url)
-        zhihu_extracted = ZhihuService.extract_url_from_share_text(url)
-        pinterest_extracted = PinterestService.extract_url_from_share_text(url)
-        reddit_extracted = RedditService.extract_url_from_share_text(url)
-        threads_extracted = ThreadsService.extract_url_from_share_text(url)
+        from services.submission_service import submit_url as submit
+        result = submit(url, source='api')
+        if not result['success']:
+            return jsonify({'success': False, 'error': 'Unsupported URL',
+                            'message': 'Enter a valid http/https URL.'}), 400
+        result['message'] = 'Task already exists' if result['duplicate'] else 'Task added to queue'
+        result['queue_size'] = processing_queue.qsize()
+        return jsonify(result), 200 if result['duplicate'] else 201
 
-        if douyin_extracted:
-            url = douyin_extracted
-            _ct = 'douyin'
-        elif weibo_extracted:
-            url = weibo_extracted
-            _ct = 'weibo'
-        elif bilibili_extracted:
-            url = bilibili_extracted
-            _ct = 'bilibili'
-        elif kuaishou_extracted:
-            url = kuaishou_extracted
-            _ct = 'kuaishou'
-        elif instagram_extracted:
-            url = instagram_extracted
-            _ct = 'instagram'
-        elif zhihu_extracted:
-            url = ZhihuService.normalize_zhihu_url(zhihu_extracted)
-            _ct = 'zhihu'
-        elif pinterest_extracted:
-            url = pinterest_extracted
-            _ct = 'pinterest'
-        elif reddit_extracted:
-            url = reddit_extracted
-            _ct = 'reddit'
-        elif threads_extracted:
-            url = threads_extracted
-            _ct = 'threads'
-        elif ZhihuService.classify_zhihu_url(url):
-            url = ZhihuService.normalize_zhihu_url(url)
-            _ct = 'zhihu'
-        elif PinterestService.is_valid_pinterest_url(url):
-            _ct = 'pinterest'
-        elif RedditService.is_valid_reddit_url(url):
-            _ct = 'reddit'
-        elif ThreadsService.is_valid_threads_url(url):
-            _ct = 'threads'
-        elif FeishuService.is_valid_feishu_url(url):
-            _ct = 'feishu'
-        elif YoutubeService.is_valid_youtube_url(url):
-            _ct = 'youtube'
-        elif XHSService.is_valid_xhs_url(url):
-            _ct = 'xhs'
-        elif WechatService.is_valid_wechat_url(url):
-            _ct = 'wechat'
-        elif InstagramService.is_valid_instagram_url(url):
-            _ct = 'instagram'
-        elif WeiboService.is_valid_weibo_url(url):
-            _ct = 'weibo'
-        elif TwitterURLParser.is_valid_twitter_url(url):
-            _ct = 'tweet'
-        else:
-            extracted = XHSService.extract_url_from_share_text(url)
-            if extracted:
-                if XHSService.is_xhslink(extracted):
-                    extracted = XHSService.resolve_xhslink(extracted)
-                extracted = XHSService.normalize_xhs_url(extracted)
-            if extracted and XHSService.is_valid_xhs_url(extracted):
-                url = extracted
-                _ct = 'xhs'
-            elif extracted and XHSService.is_xhslink(extracted):
-                # resolve_xhslink failed (SSL/network), but it's a known XHS short link
-                url = extracted
-                _ct = 'xhs'
-            elif WebpageService.is_valid_webpage_url(url):
-                _ct = 'webpage'
-            else:
-                log_unsupported_url(url)
-                error(f'Cannot process URL: {url}')
-                return jsonify({
-                    'success': False,
-                    'error': 'Unsupported URL',
-                    'message': f'Cannot process URL: {url}',
-                    'url': url
-                }), 400
-
-        # Normalize XHS URL if needed
-        if _ct == 'xhs':
-            if XHSService.is_xhslink(url):
-                url = XHSService.resolve_xhslink(url)
-            url = XHSService.normalize_xhs_url(url)
-
-        # 检查URL是否已存在
-        conn = get_db_connection()
-        existing_task = conn.execute(
-            'SELECT id, status FROM tasks WHERE url = ?', (url,)
-        ).fetchone()
-
-        if existing_task:
-            task_id = existing_task['id']
-            status = existing_task['status']
-            conn.close()
-
-            return jsonify({
-                'success': True,
-                'message': f'Task already exists (status: {status})',
-                'task_id': task_id,
-                'url': url,
-                'status': status,
-                'duplicate': True
-            }), 200
-
-        # 创建新任务
-        cursor = conn.cursor()
-        cursor.execute(
-            'INSERT INTO tasks (url, status, created_at, content_type) VALUES (?, ?, ?, ?)',
-            (url, 'pending', format_time_for_db(get_current_time()), _ct)
-        )
-        task_id = cursor.lastrowid
-        conn.commit()
-        conn.close()
-
-        # 添加到处理队列
-        enqueue_task(task_id, url)
-        info(f"[API Submit] Added {_ct} task {task_id} to queue. Queue size: {processing_queue.qsize()}")
-        
-        return jsonify({
-            'success': True,
-            'message': 'Task added to queue',
-            'task_id': task_id,
-            'url': url,
-            'status': 'pending',
-            'queue_size': processing_queue.qsize()
-        }), 201
-        
     except Exception as e:
         return jsonify({
             'success': False,
@@ -2737,35 +2503,9 @@ def test_logs():
 # Telegram bot integration
 # ---------------------------------------------------------------------------
 
-def _telegram_submit(url: str) -> dict:
-    """Submit a URL from the Telegram bot. Thread-safe — opens its own DB connection."""
-    if not TwitterURLParser.is_valid_twitter_url(url):
-        return {'success': False, 'error': 'invalid_url'}
-
-    conn = get_db_connection()
-    existing = conn.execute(
-        'SELECT id, status FROM tasks WHERE url = ?', (url,)
-    ).fetchone()
-    if existing:
-        conn.close()
-        return {
-            'success': True,
-            'duplicate': True,
-            'task_id': existing['id'],
-            'status': existing['status'],
-        }
-
-    cursor = conn.cursor()
-    cursor.execute(
-        'INSERT INTO tasks (url, status, created_at) VALUES (?, ?, ?)',
-        (url, 'pending', format_time_for_db(get_current_time()))
-    )
-    task_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    enqueue_task(task_id, url)
-    return {'success': True, 'duplicate': False, 'task_id': task_id}
-
+def _telegram_submit(url: str, *, tags=None) -> dict:
+    from services.submission_service import submit_url as submit
+    return submit(url, source='telegram', tags=tags)
 
 @app.route('/telegram')
 @login_required

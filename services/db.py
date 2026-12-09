@@ -116,8 +116,17 @@ def generate_unique_slug():
 
 def init_db():
     """初始化数据库"""
-    conn = sqlite3.connect(os.path.join(DATA_DIR, 'twitter_saver.db'))
+    db_path = os.path.join(DATA_DIR, 'twitter_saver.db')
+    existing_db = os.path.exists(db_path)
+    conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
+    version = cursor.execute('PRAGMA user_version').fetchone()[0]
+    if existing_db and version < 1:
+        backup = sqlite3.connect(db_path + '.before-submission-v1.bak')
+        try:
+            conn.backup(backup)
+        finally:
+            backup.close()
 
     # 创建任务表
     cursor.execute('''
@@ -149,7 +158,8 @@ def init_db():
         ('next_retry_time', 'TIMESTAMP'),
         ('max_retries', 'INTEGER DEFAULT 3'),
         ('share_slug', 'TEXT'),
-        ('content_type', "TEXT DEFAULT 'tweet'")
+        ('content_type', "TEXT DEFAULT 'tweet'"),
+        ('canonical_key', 'TEXT')
     ]
 
     for column_name, column_def in new_columns:
@@ -167,6 +177,18 @@ def init_db():
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_next_retry_time ON tasks(next_retry_time)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_retry_count ON tasks(retry_count)')
     cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_share_slug ON tasks(share_slug)')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_canonical_key ON tasks(canonical_key)')
+    cursor.execute('''CREATE TABLE IF NOT EXISTS task_tags (
+        task_id INTEGER NOT NULL, tag TEXT NOT NULL,
+        PRIMARY KEY (task_id, tag), FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+    )''')
+    # Backfill in place; existing tasks and saved media never move.
+    from services.submission_service import canonical_key_for
+    for task_id, url, kind in cursor.execute(
+        'SELECT id, url, content_type FROM tasks WHERE canonical_key IS NULL'
+    ).fetchall():
+        cursor.execute('UPDATE tasks SET canonical_key=? WHERE id=?',
+                       (canonical_key_for(url, kind), task_id))
 
     # App settings table
     cursor.execute('''
@@ -230,6 +252,7 @@ def init_db():
         )
     ''')
 
+    cursor.execute('PRAGMA user_version=1')
     conn.commit()
     conn.close()
 
@@ -302,6 +325,7 @@ def rebuild_fts_index():
 def get_db_connection():
     """获取数据库连接"""
     conn = sqlite3.connect(os.path.join(DATA_DIR, 'twitter_saver.db'))
+    conn.execute('PRAGMA foreign_keys=ON')
     conn.row_factory = sqlite3.Row
     return conn
 

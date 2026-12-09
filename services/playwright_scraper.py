@@ -1209,12 +1209,6 @@ class TwitterPlaywrightScraper:
                 for img in images:
                     src = await img.get_attribute('src')
                     if src and 'pbs.twimg.com/media/' in src:  # Only tweet media, not avatars
-                        # Get original size image
-                        if '?format=' in src:
-                            src = src.split('?')[0] + '?format=jpg&name=large'
-                        elif '&name=' not in src:
-                            src = src + '?name=large'
-                        
                         if src not in media_urls:
                             media_urls.append(src)
                             media_types.append('photo')
@@ -1229,10 +1223,6 @@ class TwitterPlaywrightScraper:
                         if src not in media_urls and 'profile_images' not in src:
                             # Clean and optimize URL
                             if 'pbs.twimg.com/media/' in src:
-                                if '?format=' in src:
-                                    src = src.split('?')[0] + '?format=jpg&name=large'
-                                elif '&name=' not in src:
-                                    src = src + '?name=large'
                                 media_urls.append(src)
                                 media_types.append('photo')
                             elif 'video.twimg.com' in src:
@@ -1719,13 +1709,6 @@ class TwitterPlaywrightScraper:
             for url in high_quality_media:
                 media_id = get_media_id(url)
                 if media_id not in existing_media_ids:
-                    # Standardize to large format for images
-                    if 'pbs.twimg.com/media/' in url:
-                        if '?format=' in url:
-                            url = url.split('?')[0] + '?format=jpg&name=large'
-                        elif '&name=' not in url:
-                            url = url + '?name=large'
-
                     media_urls.append(url)
                     existing_media_ids.add(media_id)
 
