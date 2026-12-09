@@ -209,6 +209,9 @@ nul
 users.json
 telegram_owner.json
 *_cookies.json
+# Local cookie exports (may hold live session cookies; never commit)
+douyin_cookies.txt
+*cookies*.txt
 to_do.txt
 
 # Runtime secrets

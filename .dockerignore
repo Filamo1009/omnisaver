@@ -11,6 +11,8 @@ twitter_saver.db
 users.json
 secret_key.txt
 telegram_owner.json
+*_cookies.json
+*cookies*.txt
 saved_tweets/
 docker-data/
 

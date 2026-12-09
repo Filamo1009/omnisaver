@@ -71,7 +71,9 @@ class TestTwitterURLParser(unittest.TestCase):
         for url in self.valid_urls:
             with self.subTest(url=url):
                 normalized = TwitterURLParser.normalize_url(url)
-                expected = f"https://twitter.com/i/status/{self.expected_tweet_id}"
+                # normalize_url keeps the username so media loads correctly
+                username = "elonmusk" if "elonmusk" in url else "user"
+                expected = f"https://x.com/{username}/status/{self.expected_tweet_id}"
                 self.assertEqual(normalized, expected)
     
     def test_normalize_url_invalid(self):
