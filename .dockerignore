@@ -47,3 +47,5 @@ docs/plans/
 # Claude
 .claude/
 CLAUDE.md
+
+diagnostics/

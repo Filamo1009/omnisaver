@@ -232,3 +232,6 @@ tweets.db
 zhihu_profile/
 
 .agent/
+
+# Zhihu capture diagnostics (HAR/trace files hold login cookies)
+diagnostics/
